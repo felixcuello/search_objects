@@ -9,7 +9,8 @@ For every photo in app/static/samples it:
 Run it from the search_objects/ folder (needs torch/transformers for OWLv2 and an OPENAI_API_KEY):
 
     python poc/compare_detectors/compare.py
-    python poc/compare_detectors/compare.py --model gpt-4.1-mini --samples comedor living
+    python poc/compare_detectors/compare.py --model gpt-4.1 --samples comedor living
+    python poc/compare_detectors/compare.py --skip-local --model <another-model>   # cheap: OpenAI only
     python poc/compare_detectors/compare.py --skip-local          # only the OpenAI side
     python poc/compare_detectors/compare.py --skip-openai         # only OWLv2 (no API key needed)
 
@@ -53,17 +54,20 @@ PROMPT = """You are an object detector for photos of interiors (kitchens, living
 Find every instance of the objects listed below. Use ONLY these labels, written exactly as given:
 {labels}
 
-For each instance return a tight bounding box in coordinates NORMALIZED to the image:
-x and y go from 0.0 to 1.0, with (0, 0) at the top-left corner and (1, 1) at the bottom-right.
+For each instance return a tight bounding box (it must hug the visible object, not the surrounding area)
+in INTEGER coordinates from 0 to 1000 relative to the image: x grows to the right and y grows downward,
+with (0, 0) at the top-left corner and (1000, 1000) at the bottom-right corner, whatever the image shape.
 
 Reply with JSON only, in this shape:
 {{"objects": [{{"label": "<one of the labels>", "confidence": <0.0-1.0>,
-"xmin": <float>, "ymin": <float>, "xmax": <float>, "ymax": <float>}}]}}
+"xmin": <int>, "ymin": <int>, "xmax": <int>, "ymax": <int>}}]}}
 If the same kind of object appears several times, return one entry per instance.
 Do not return objects that are not in the list."""
 
 
-def detect_openai(image: Image.Image, labels: list[str], model: str) -> tuple[list[dict], dict]:
+def detect_openai(
+    image: Image.Image, labels: list[str], model: str, detail: str = "high"
+) -> tuple[list[dict], dict]:
     """Ask the model for boxes. Returns (objects in pixels, usage dict)."""
     from openai import OpenAI
 
@@ -78,7 +82,7 @@ def detect_openai(image: Image.Image, labels: list[str], model: str) -> tuple[li
                 "role": "user",
                 "content": [
                     {"type": "text", "text": PROMPT.format(labels="\n".join(f"- {l}" for l in labels))},
-                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    {"type": "image_url", "image_url": {"url": data_uri, "detail": detail}},
                 ],
             }
         ],
@@ -94,6 +98,7 @@ def detect_openai(image: Image.Image, labels: list[str], model: str) -> tuple[li
 def parse_openai_objects(text: str, size: tuple[int, int], labels: list[str]) -> list[dict]:
     """Turn the model's JSON into pixel boxes; drop unknown labels and degenerate boxes."""
     width, height = size
+    scale = 1000.0  # the prompt asks for integers from 0 to 1000
     try:
         raw = json.loads(text).get("objects", [])
     except (json.JSONDecodeError, AttributeError):
@@ -109,10 +114,10 @@ def parse_openai_objects(text: str, size: tuple[int, int], labels: list[str]) ->
         if label not in labels:
             continue
         box = {
-            "xmin": int(max(0.0, xmin) * width),
-            "ymin": int(max(0.0, ymin) * height),
-            "xmax": int(min(1.0, xmax) * width),
-            "ymax": int(min(1.0, ymax) * height),
+            "xmin": int(max(0.0, xmin) / scale * width),
+            "ymin": int(max(0.0, ymin) / scale * height),
+            "xmax": int(min(scale, xmax) / scale * width),
+            "ymax": int(min(scale, ymax) / scale * height),
         }
         if box["xmax"] - box["xmin"] < 2 or box["ymax"] - box["ymin"] < 2:
             continue
@@ -196,6 +201,10 @@ def side_by_side(image, local, openai_objects, title_local, title_openai) -> Ima
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"OpenAI vision model (default {DEFAULT_MODEL})")
+    parser.add_argument(
+        "--detail", default="high", choices=["low", "high", "auto"],
+        help="image detail sent to OpenAI (default high: more tokens, finer boxes)",
+    )
     parser.add_argument("--samples", nargs="*", help="sample ids to run (default: all of static/samples)")
     parser.add_argument("--threshold", type=float, default=0.3, help="OWLv2 score threshold (default 0.3)")
     parser.add_argument("--skip-local", action="store_true")
@@ -218,7 +227,8 @@ def main() -> int:
         print(f"No sample photos found in {SAMPLES_DIR}")
         return 1
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = OUTPUT_DIR / args.model.replace("/", "_")  # one folder per model, runs do not overwrite
+    out_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     for photo in photos:
         image = Image.open(photo).convert("RGB")
@@ -232,7 +242,7 @@ def main() -> int:
             row["local_count"] = len(local)
         if not args.skip_openai:
             started = time.perf_counter()
-            openai_objects, usage = detect_openai(image, labels, args.model)
+            openai_objects, usage = detect_openai(image, labels, args.model, args.detail)
             row["openai_seconds"] = round(time.perf_counter() - started, 2)
             row["openai_count"] = len(openai_objects)
             row["openai_usage"] = usage
@@ -246,16 +256,18 @@ def main() -> int:
             f", {row['openai_seconds']}s" if "openai_seconds" in row else ""
         )
         side_by_side(image, local, openai_objects, title_local, title_openai).save(
-            OUTPUT_DIR / f"{photo.stem}.jpg", quality=90
+            out_dir / f"{photo.stem}.jpg", quality=90
         )
         row["local"] = local
         row["openai"] = openai_objects
         rows.append(row)
         print(f"done {photo.stem}", flush=True)
 
-    (OUTPUT_DIR / "summary.json").write_text(json.dumps({"model": args.model, "rows": rows}, indent=2))
+    (out_dir / "summary.json").write_text(
+        json.dumps({"model": args.model, "detail": args.detail, "rows": rows}, indent=2)
+    )
     print_table(rows, args.model)
-    print(f"\nImages and summary.json saved in {OUTPUT_DIR}")
+    print(f"\nImages and summary.json saved in {out_dir}")
     return 0
 
 
